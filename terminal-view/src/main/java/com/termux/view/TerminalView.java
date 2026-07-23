@@ -797,11 +797,6 @@ public final class TerminalView extends View {
         if (event.isAltPressed() || leftAltDown) keyMod |= KeyHandler.KEYMOD_ALT;
         if (shiftDown) keyMod |= KeyHandler.KEYMOD_SHIFT;
         if (event.isNumLockOn()) keyMod |= KeyHandler.KEYMOD_NUM_LOCK;
-        // https://github.com/termux/termux-app/issues/731
-        if (!event.isFunctionPressed() && handleKeyCode(keyCode, keyMod)) {
-            if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) mClient.logInfo(LOG_TAG, "handleKeyCode() took key event");
-            return true;
-        }
 
         // Clear Ctrl since we handle that ourselves:
         int bitsToClear = KeyEvent.META_CTRL_MASK;
@@ -819,6 +814,23 @@ public final class TerminalView extends View {
         int result = event.getUnicodeChar(effectiveMetaState);
         if (TERMINAL_VIEW_KEY_LOGGING_ENABLED)
             mClient.logInfo(LOG_TAG, "KeyEvent#getUnicodeChar(" + effectiveMetaState + ") returned: " + result);
+
+        TerminalEmulator term = mTermSession.getEmulator();
+        if (term.isKittyKeyboardReportAllKeys() || (term.shouldDisambiguateKittyKeyboard() && (controlDown || leftAltDown || result == 0))) {
+            String code = KeyHandler.getKittyCode(keyCode, keyMod, result, term.isKittyKeyboardReportEvents(), event.getRepeatCount() > 0 ? 2 : 1,
+                term.isKittyKeyboardReportAlternates(), term.isKittyKeyboardReportAllKeys() && term.isKittyKeyboardReportText());
+            if (code != null) {
+                mTermSession.write(code);
+                return true;
+            }
+        }
+
+        // https://github.com/termux/termux-app/issues/731
+        if (!event.isFunctionPressed() && handleKeyCode(keyCode, keyMod)) {
+            if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) mClient.logInfo(LOG_TAG, "handleKeyCode() took key event");
+            return true;
+        }
+
         if (result == 0) {
             return false;
         }
@@ -859,6 +871,12 @@ public final class TerminalView extends View {
         final boolean altDown = leftAltDownFromEvent || mClient.readAltKey();
 
         if (mClient.onCodePoint(codePoint, controlDown, mTermSession)) return;
+
+        String kittyCode = getKittyCodeForInputCodePoint(mTermSession.getEmulator(), codePoint, controlDown, altDown);
+        if (kittyCode != null) {
+            mTermSession.write(kittyCode);
+            return;
+        }
 
         if (controlDown) {
             if (codePoint >= 'a' && codePoint <= 'z') {
@@ -906,6 +924,13 @@ public final class TerminalView extends View {
             // If left alt, send escape before the code point to make e.g. Alt+B and Alt+F work in readline:
             mTermSession.writeCodePoint(altDown, codePoint);
         }
+    }
+
+    static String getKittyCodeForInputCodePoint(TerminalEmulator term, int codePoint, boolean controlDown, boolean altDown) {
+        int keyMod = (controlDown ? KeyHandler.KEYMOD_CTRL : 0) | (altDown ? KeyHandler.KEYMOD_ALT : 0);
+        return KeyHandler.getKittyCodeForCodePoint(codePoint, keyMod, term.shouldDisambiguateKittyKeyboard(),
+                term.isKittyKeyboardReportAllKeys(), term.isKittyKeyboardReportEvents(),
+                term.isKittyKeyboardReportAlternates(), term.isKittyKeyboardReportText());
     }
 
     /** Input the specified keyCode if applicable and return if the input was consumed. */
@@ -968,6 +993,29 @@ public final class TerminalView extends View {
             return super.onKeyUp(keyCode, event);
         }
 
+        TerminalEmulator term = mTermSession.getEmulator();
+        if (term.isKittyKeyboardReportEvents()) {
+            final int metaState = event.getMetaState();
+            final boolean controlDown = event.isCtrlPressed() || mClient.readControlKey();
+            final boolean leftAltDown = (metaState & KeyEvent.META_ALT_LEFT_ON) != 0 || mClient.readAltKey();
+            final boolean shiftDown = event.isShiftPressed() || mClient.readShiftKey();
+
+            int keyMod = 0;
+            if (controlDown) keyMod |= KeyHandler.KEYMOD_CTRL;
+            if (event.isAltPressed() || leftAltDown) keyMod |= KeyHandler.KEYMOD_ALT;
+            if (shiftDown) keyMod |= KeyHandler.KEYMOD_SHIFT;
+            if (event.isNumLockOn()) keyMod |= KeyHandler.KEYMOD_NUM_LOCK;
+
+            int effectiveMetaState = event.getMetaState() & ~(KeyEvent.META_CTRL_MASK | KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON);
+            if (shiftDown) effectiveMetaState |= KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
+            int result = event.getUnicodeChar(effectiveMetaState);
+            if (term.isKittyKeyboardReportAllKeys() || (term.shouldDisambiguateKittyKeyboard() && (controlDown || leftAltDown || result == 0))) {
+                String code = KeyHandler.getKittyCode(keyCode, keyMod, result, true, 3, term.isKittyKeyboardReportAlternates(),
+                    term.isKittyKeyboardReportAllKeys() && term.isKittyKeyboardReportText());
+                if (code != null) mTermSession.write(code);
+            }
+        }
+
         return true;
     }
 
@@ -1017,7 +1065,6 @@ public final class TerminalView extends View {
             }
 
             mRenderer.render(mEmulator, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3]);
-
             // render the text selection handles
             renderTextSelection();
         }

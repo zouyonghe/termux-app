@@ -3,7 +3,9 @@ package com.termux.terminal;
 import android.util.Base64;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Stack;
@@ -87,12 +89,25 @@ public final class TerminalEmulator {
     private static final int ESC_CSI_UNSUPPORTED_PARAMETER_BYTE = 22;
     /** Escape processing: ESC [ <parameter bytes> <intermediate bytes> */
     private static final int ESC_CSI_UNSUPPORTED_INTERMEDIATE_BYTE = 23;
+    /** Escape processing: ESC [ = */
+    private static final int ESC_CSI_EQUAL = 24;
+    /** Escape processing: ESC [ < */
+    private static final int ESC_CSI_LESSTHAN = 25;
 
     /** The number of parameter arguments including colon separated sub-parameters. */
     private static final int MAX_ESCAPE_PARAMETERS = 32;
 
     /** Needs to be large enough to contain reasonable OSC 52 pastes. */
     private static final int MAX_OSC_STRING_LENGTH = 8192;
+
+    private static final int KITTY_KEYBOARD_FLAG_DISAMBIGUATE = 1;
+    private static final int KITTY_KEYBOARD_FLAG_REPORT_EVENTS = 1 << 1;
+    private static final int KITTY_KEYBOARD_FLAG_REPORT_ALTERNATES = 1 << 2;
+    private static final int KITTY_KEYBOARD_FLAG_REPORT_ALL_KEYS = 1 << 3;
+    private static final int KITTY_KEYBOARD_FLAG_REPORT_TEXT = 1 << 4;
+    private static final int KITTY_KEYBOARD_SUPPORTED_FLAGS = KITTY_KEYBOARD_FLAG_DISAMBIGUATE | KITTY_KEYBOARD_FLAG_REPORT_EVENTS |
+        KITTY_KEYBOARD_FLAG_REPORT_ALTERNATES | KITTY_KEYBOARD_FLAG_REPORT_ALL_KEYS | KITTY_KEYBOARD_FLAG_REPORT_TEXT;
+    private static final int KITTY_KEYBOARD_MODE_STACK_MAX_SIZE = 20;
 
     /** DECSET 1 - application cursor keys. */
     private static final int DECSET_BIT_APPLICATION_CURSOR_KEYS = 1;
@@ -199,6 +214,10 @@ public final class TerminalEmulator {
 
     private final SavedScreenState mSavedStateMain = new SavedScreenState();
     private final SavedScreenState mSavedStateAlt = new SavedScreenState();
+
+    private int mKittyKeyboardFlagsMain, mKittyKeyboardFlagsAlt;
+    private final Deque<Integer> mKittyKeyboardModeStackMain = new ArrayDeque<>();
+    private final Deque<Integer> mKittyKeyboardModeStackAlt = new ArrayDeque<>();
 
     /** http://www.vt100.net/docs/vt102-ug/table5-15.html */
     private boolean mUseLineDrawingG0, mUseLineDrawingG1, mUseLineDrawingUsesG0 = true;
@@ -481,6 +500,31 @@ public final class TerminalEmulator {
         return isDecsetInternalBitSet(DECSET_BIT_APPLICATION_CURSOR_KEYS);
     }
 
+    public int getKittyKeyboardFlags() {
+        return mScreen == mAltBuffer ? mKittyKeyboardFlagsAlt : mKittyKeyboardFlagsMain;
+    }
+
+    public boolean isKittyKeyboardReportEvents() {
+        return (getKittyKeyboardFlags() & KITTY_KEYBOARD_FLAG_REPORT_EVENTS) != 0;
+    }
+
+    public boolean isKittyKeyboardReportAllKeys() {
+        return (getKittyKeyboardFlags() & KITTY_KEYBOARD_FLAG_REPORT_ALL_KEYS) != 0;
+    }
+
+    public boolean isKittyKeyboardReportText() {
+        return (getKittyKeyboardFlags() & KITTY_KEYBOARD_FLAG_REPORT_TEXT) != 0;
+    }
+
+    public boolean isKittyKeyboardReportAlternates() {
+        return (getKittyKeyboardFlags() & KITTY_KEYBOARD_FLAG_REPORT_ALTERNATES) != 0;
+    }
+
+    public boolean shouldDisambiguateKittyKeyboard() {
+        int flags = getKittyKeyboardFlags();
+        return (flags & (KITTY_KEYBOARD_FLAG_DISAMBIGUATE | KITTY_KEYBOARD_FLAG_REPORT_ALL_KEYS)) != 0;
+    }
+
     /** If mouse events are being sent as escape codes to the terminal. */
     public boolean isMouseTrackingActive() {
         return isDecsetInternalBitSet(DECSET_BIT_MOUSE_TRACKING_PRESS_RELEASE) || isDecsetInternalBitSet(DECSET_BIT_MOUSE_TRACKING_BUTTON_EVENT);
@@ -678,6 +722,12 @@ public final class TerminalEmulator {
                         break;
                     case ESC_CSI_BIGGERTHAN:
                         doCsiBiggerThan(b);
+                        break;
+                    case ESC_CSI_EQUAL:
+                        doCsiEqual(b);
+                        break;
+                    case ESC_CSI_LESSTHAN:
+                        doCsiLessThan(b);
                         break;
                     case ESC_CSI_DOLLAR:
                         boolean originMode = isDecsetInternalBitSet(DECSET_BIT_ORIGIN_MODE);
@@ -1055,8 +1105,6 @@ public final class TerminalEmulator {
             // A String Terminator (ST), ending the APC escape sequence.
             finishSequence();
         } else {
-            // The Escape character was not the start of a String Terminator (ST),
-            // but instead just data inside of the APC escape sequence.
             continueSequence(ESC_APC);
         }
     }
@@ -1136,8 +1184,9 @@ public final class TerminalEmulator {
                 long style = getStyle();
                 for (int row = startRow; row < endRow; row++) {
                     for (int col = startCol; col < endCol; col++) {
-                        if ((TextStyle.decodeEffect(mScreen.getStyleAt(row, col)) & TextStyle.CHARACTER_ATTRIBUTE_PROTECTED) == 0)
+                        if ((TextStyle.decodeEffect(mScreen.getStyleAt(row, col)) & TextStyle.CHARACTER_ATTRIBUTE_PROTECTED) == 0) {
                             mScreen.setChar(col, row, fillChar, style);
+                        }
                     }
                 }
                 break;
@@ -1178,8 +1227,62 @@ public final class TerminalEmulator {
             case '$':
                 continueSequence(ESC_CSI_QUESTIONMARK_ARG_DOLLAR);
                 return;
+            case 'u':
+                mSession.write(String.format(Locale.US, "\033[?%du", getKittyKeyboardFlags()));
+                break;
             default:
                 parseArg(b);
+        }
+    }
+
+    private void setKittyKeyboardFlags(int flags) {
+        flags &= KITTY_KEYBOARD_SUPPORTED_FLAGS;
+        if (mScreen == mAltBuffer) {
+            mKittyKeyboardFlagsAlt = flags;
+        } else {
+            mKittyKeyboardFlagsMain = flags;
+        }
+    }
+
+    private Deque<Integer> getKittyKeyboardModeStack() {
+        return mScreen == mAltBuffer ? mKittyKeyboardModeStackAlt : mKittyKeyboardModeStackMain;
+    }
+
+    private void pushKittyKeyboardMode(int flags) {
+        Deque<Integer> stack = getKittyKeyboardModeStack();
+        if (stack.size() == KITTY_KEYBOARD_MODE_STACK_MAX_SIZE) stack.removeFirst();
+        stack.addLast(getKittyKeyboardFlags());
+        setKittyKeyboardFlags(flags);
+    }
+
+    private void popKittyKeyboardMode(int count) {
+        if (count < 1) count = 1;
+        Deque<Integer> stack = getKittyKeyboardModeStack();
+        int flags = 0;
+        for (int i = 0; i < count; i++) {
+            if (stack.isEmpty()) {
+                flags = 0;
+                break;
+            }
+            flags = stack.removeLast();
+        }
+        setKittyKeyboardFlags(flags);
+    }
+
+    private void setKittyKeyboardMode(int flags, int mode) {
+        switch (mode) {
+            case 1:
+                setKittyKeyboardFlags(flags);
+                break;
+            case 2:
+                setKittyKeyboardFlags(getKittyKeyboardFlags() | flags);
+                break;
+            case 3:
+                setKittyKeyboardFlags(getKittyKeyboardFlags() & ~flags);
+                break;
+            default:
+                unknownParameter(mode);
+                break;
         }
     }
 
@@ -1269,8 +1372,9 @@ public final class TerminalEmulator {
                     // Check if buffer size needs to be updated:
                     if (resized) resizeScreen();
                     // Clear new screen if alt buffer:
-                    if (newScreen == mAltBuffer)
+                    if (newScreen == mAltBuffer) {
                         newScreen.blockSet(0, 0, mColumns, mRows, ' ', getStyle());
+                    }
                 }
                 break;
             }
@@ -1356,6 +1460,31 @@ public final class TerminalEmulator {
                 // some special control character cases, e.g., Control-Space to make a NUL.
                 // (2) enables this feature for keys including the exceptions listed.
                 Logger.logError(mClient, LOG_TAG, "(ignored) CSI > MODIFY RESOURCE: " + getArg0(-1) + " to " + getArg1(-1));
+                break;
+            case 'u':
+                pushKittyKeyboardMode(getArg0(0));
+                break;
+            default:
+                parseArg(b);
+                break;
+        }
+    }
+
+    private void doCsiLessThan(int b) {
+        switch (b) {
+            case 'u':
+                popKittyKeyboardMode(getArg0(1));
+                break;
+            default:
+                parseArg(b);
+                break;
+        }
+    }
+
+    private void doCsiEqual(int b) {
+        switch (b) {
+            case 'u':
+                setKittyKeyboardMode(getArg0(0), getArg1(1));
                 break;
             default:
                 parseArg(b);
@@ -1702,8 +1831,10 @@ public final class TerminalEmulator {
                 continueSequence(ESC_CSI_BIGGERTHAN);
                 break;
             case '<': // "Esc [ <" -- start of a private parameter byte
+                continueSequence(ESC_CSI_LESSTHAN);
+                break;
             case '=': // "Esc [ =" -- start of a private parameter byte
-                continueSequence(ESC_CSI_UNSUPPORTED_PARAMETER_BYTE);
+                continueSequence(ESC_CSI_EQUAL);
                 break;
             case '`': // Horizontal position absolute (HPA - http://www.vt100.net/docs/vt510-rm/HPA).
                 setCursorColRespectingOriginMode(getArg0(1) - 1);
@@ -2559,6 +2690,9 @@ public final class TerminalEmulator {
         setDecsetinternalBit(DECSET_BIT_AUTOWRAP, true);
         setDecsetinternalBit(DECSET_BIT_CURSOR_ENABLED, true);
         mSavedDecSetFlags = mSavedStateMain.mSavedDecFlags = mSavedStateAlt.mSavedDecFlags = mCurrentDecSetFlags;
+        mKittyKeyboardFlagsMain = mKittyKeyboardFlagsAlt = 0;
+        mKittyKeyboardModeStackMain.clear();
+        mKittyKeyboardModeStackAlt.clear();
 
         // XXX: Should we set terminal driver back to IUTF8 with termios?
         mUtf8Index = mUtf8ToFollow = 0;

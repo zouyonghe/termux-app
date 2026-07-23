@@ -153,6 +153,91 @@ public final class KeyHandler {
         return getCode(keyCode, keyMod, cursorKeysApplication, keypadApplication);
     }
 
+    public static String getKittyCode(int keyCode, int keyMode, int codePoint, boolean reportEvent, int eventType, boolean reportAlternates, boolean reportText) {
+        int kittyModifier = 1;
+        if ((keyMode & KEYMOD_SHIFT) != 0) kittyModifier += 1;
+        if ((keyMode & KEYMOD_ALT) != 0) kittyModifier += 2;
+        if ((keyMode & KEYMOD_CTRL) != 0) kittyModifier += 4;
+        if ((keyMode & KEYMOD_NUM_LOCK) != 0) kittyModifier += 128;
+
+        String modifier = String.valueOf(kittyModifier) + (reportEvent ? ":" + eventType : "");
+        switch (keyCode) {
+            case KEYCODE_DPAD_UP:
+                return "\033[1;" + modifier + "A";
+            case KEYCODE_DPAD_DOWN:
+                return "\033[1;" + modifier + "B";
+            case KEYCODE_DPAD_RIGHT:
+                return "\033[1;" + modifier + "C";
+            case KEYCODE_DPAD_LEFT:
+                return "\033[1;" + modifier + "D";
+            case KEYCODE_MOVE_HOME:
+                return "\033[1;" + modifier + "H";
+            case KEYCODE_MOVE_END:
+                return "\033[1;" + modifier + "F";
+            case KEYCODE_F1:
+                return "\033[1;" + modifier + "P";
+            case KEYCODE_F2:
+                return "\033[1;" + modifier + "Q";
+            case KEYCODE_F3:
+                return "\033[1;" + modifier + "R";
+            case KEYCODE_F4:
+                return "\033[1;" + modifier + "S";
+            case KEYCODE_INSERT:
+                return "\033[2;" + modifier + "~";
+            case KEYCODE_FORWARD_DEL:
+                return "\033[3;" + modifier + "~";
+            case KEYCODE_PAGE_UP:
+                return "\033[5;" + modifier + "~";
+            case KEYCODE_PAGE_DOWN:
+                return "\033[6;" + modifier + "~";
+            case KEYCODE_F5:
+            case KEYCODE_F6:
+            case KEYCODE_F7:
+            case KEYCODE_F8:
+            case KEYCODE_F9:
+            case KEYCODE_F10:
+            case KEYCODE_F11:
+            case KEYCODE_F12:
+                int[] fnNumbers = {15, 17, 18, 19, 20, 21, 23, 24};
+                return "\033[" + fnNumbers[keyCode - KEYCODE_F5] + ";" + modifier + "~";
+            case KEYCODE_ESCAPE:
+            case KEYCODE_BACK:
+                codePoint = 27;
+                break;
+            case KEYCODE_ENTER:
+            case KEYCODE_NUMPAD_ENTER:
+                codePoint = 13;
+                break;
+            case KEYCODE_DEL:
+                codePoint = 127;
+                break;
+            case KEYCODE_TAB:
+                codePoint = 9;
+                break;
+            default:
+                if (codePoint <= 0) return null;
+                break;
+        }
+
+        int baseCodePoint = Character.toLowerCase(codePoint);
+        String key = String.valueOf(baseCodePoint);
+        if (reportAlternates && codePoint >= 32 && (codePoint < 0x80 || codePoint > 0x9f) && codePoint != baseCodePoint) {
+            key += ":" + codePoint;
+        }
+
+        if (reportText && codePoint >= 32 && (codePoint < 0x80 || codePoint > 0x9f)) {
+            return "\033[" + key + ";" + modifier + ";" + codePoint + "u";
+        }
+        return "\033[" + key + ";" + modifier + "u";
+    }
+
+    public static String getKittyCodeForCodePoint(int codePoint, int keyMode, boolean disambiguate, boolean reportAll,
+                                                  boolean reportEvents, boolean reportAlternates, boolean reportText) {
+        boolean hasModifiers = (keyMode & (KEYMOD_ALT | KEYMOD_CTRL)) != 0;
+        if (!reportAll && (!disambiguate || !hasModifiers)) return null;
+        return getKittyCode(0, keyMode, codePoint, reportEvents, 1, reportAlternates, reportAll && reportText);
+    }
+
     public static String getCode(int keyCode, int keyMode, boolean cursorApp, boolean keypadApplication) {
         boolean numLockOn = (keyMode & KEYMOD_NUM_LOCK) != 0;
         keyMode &= ~KEYMOD_NUM_LOCK;
