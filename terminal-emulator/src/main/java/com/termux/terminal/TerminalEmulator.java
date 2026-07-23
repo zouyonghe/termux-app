@@ -3,7 +3,10 @@ package com.termux.terminal;
 import android.util.Base64;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Deque;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Stack;
@@ -87,12 +90,28 @@ public final class TerminalEmulator {
     private static final int ESC_CSI_UNSUPPORTED_PARAMETER_BYTE = 22;
     /** Escape processing: ESC [ <parameter bytes> <intermediate bytes> */
     private static final int ESC_CSI_UNSUPPORTED_INTERMEDIATE_BYTE = 23;
+    /** Escape processing: ESC [ = */
+    private static final int ESC_CSI_EQUAL = 24;
+    /** Escape processing: ESC [ < */
+    private static final int ESC_CSI_LESSTHAN = 25;
 
     /** The number of parameter arguments including colon separated sub-parameters. */
     private static final int MAX_ESCAPE_PARAMETERS = 32;
 
     /** Needs to be large enough to contain reasonable OSC 52 pastes. */
     private static final int MAX_OSC_STRING_LENGTH = 8192;
+
+    /** Bounds an APC kitty graphics header while allowing its G prefix plus maximum-length control data. */
+    private static final int MAX_APC_COMMAND_LENGTH = 1 + KittyGraphicsCommand.MAX_CONTROL_DATA_LENGTH;
+
+    private static final int KITTY_KEYBOARD_FLAG_DISAMBIGUATE = 1;
+    private static final int KITTY_KEYBOARD_FLAG_REPORT_EVENTS = 1 << 1;
+    private static final int KITTY_KEYBOARD_FLAG_REPORT_ALTERNATES = 1 << 2;
+    private static final int KITTY_KEYBOARD_FLAG_REPORT_ALL_KEYS = 1 << 3;
+    private static final int KITTY_KEYBOARD_FLAG_REPORT_TEXT = 1 << 4;
+    private static final int KITTY_KEYBOARD_SUPPORTED_FLAGS = KITTY_KEYBOARD_FLAG_DISAMBIGUATE | KITTY_KEYBOARD_FLAG_REPORT_EVENTS |
+        KITTY_KEYBOARD_FLAG_REPORT_ALTERNATES | KITTY_KEYBOARD_FLAG_REPORT_ALL_KEYS | KITTY_KEYBOARD_FLAG_REPORT_TEXT;
+    private static final int KITTY_KEYBOARD_MODE_STACK_MAX_SIZE = 20;
 
     /** DECSET 1 - application cursor keys. */
     private static final int DECSET_BIT_APPLICATION_CURSOR_KEYS = 1;
@@ -188,6 +207,14 @@ public final class TerminalEmulator {
     /** Holds OSC and device control arguments, which can be strings. */
     private final StringBuilder mOSCOrDeviceControlArgs = new StringBuilder();
 
+    /** Holds an APC command until its String Terminator is received. */
+    private final StringBuilder mApcArgs = new StringBuilder();
+    private boolean mDiscardingApc;
+    private boolean mApcPayloadStarted;
+    private int mApcPayloadLength;
+
+    private final KittyGraphicsManager mKittyGraphicsManager;
+
     /**
      * True if the current escape sequence should continue, false if the current escape sequence should be terminated.
      * Used when parsing a single character.
@@ -199,6 +226,10 @@ public final class TerminalEmulator {
 
     private final SavedScreenState mSavedStateMain = new SavedScreenState();
     private final SavedScreenState mSavedStateAlt = new SavedScreenState();
+
+    private int mKittyKeyboardFlagsMain, mKittyKeyboardFlagsAlt;
+    private final Deque<Integer> mKittyKeyboardModeStackMain = new ArrayDeque<>();
+    private final Deque<Integer> mKittyKeyboardModeStackAlt = new ArrayDeque<>();
 
     /** http://www.vt100.net/docs/vt102-ug/table5-15.html */
     private boolean mUseLineDrawingG0, mUseLineDrawingG1, mUseLineDrawingUsesG0 = true;
@@ -327,6 +358,7 @@ public final class TerminalEmulator {
 
     public TerminalEmulator(TerminalOutput session, int columns, int rows, int cellWidthPixels, int cellHeightPixels, Integer transcriptRows, TerminalSessionClient client) {
         mSession = session;
+        mKittyGraphicsManager = new KittyGraphicsManager(session);
         mScreen = mMainBuffer = new TerminalBuffer(columns, getTerminalTranscriptRows(transcriptRows), rows);
         mAltBuffer = new TerminalBuffer(columns, rows, rows);
         mClient = client;
@@ -419,6 +451,7 @@ public final class TerminalEmulator {
         mScreen.resize(mColumns, mRows, newTotalRows, cursor, getStyle(), isAlternateBufferActive());
         mCursorCol = cursor[0];
         mCursorRow = cursor[1];
+        mKittyGraphicsManager.onResize(mColumns, mRows);
     }
 
     public int getCursorRow() {
@@ -427,6 +460,20 @@ public final class TerminalEmulator {
 
     public int getCursorCol() {
         return mCursorCol;
+    }
+
+    /** Immutable snapshot for a later renderer. */
+    public List<KittyGraphicsPlacement> getKittyGraphicsPlacements() {
+        return mKittyGraphicsManager.getPlacementsSnapshot(isAlternateBufferActive());
+    }
+
+    /** Immutable image snapshot for a later renderer, or null when image data was deleted. */
+    public KittyGraphicsImage getKittyGraphicsImage(int imageId) {
+        return mKittyGraphicsManager.getImageSnapshot(imageId);
+    }
+
+    public boolean hasPlayingKittyGraphicsAnimation() {
+        return mKittyGraphicsManager.hasPlayingAnimation();
     }
 
     /** Get the terminal cursor style. It will be one of {@link #TERMINAL_CURSOR_STYLES_LIST} */
@@ -479,6 +526,31 @@ public final class TerminalEmulator {
 
     public boolean isCursorKeysApplicationMode() {
         return isDecsetInternalBitSet(DECSET_BIT_APPLICATION_CURSOR_KEYS);
+    }
+
+    public int getKittyKeyboardFlags() {
+        return mScreen == mAltBuffer ? mKittyKeyboardFlagsAlt : mKittyKeyboardFlagsMain;
+    }
+
+    public boolean isKittyKeyboardReportEvents() {
+        return (getKittyKeyboardFlags() & KITTY_KEYBOARD_FLAG_REPORT_EVENTS) != 0;
+    }
+
+    public boolean isKittyKeyboardReportAllKeys() {
+        return (getKittyKeyboardFlags() & KITTY_KEYBOARD_FLAG_REPORT_ALL_KEYS) != 0;
+    }
+
+    public boolean isKittyKeyboardReportText() {
+        return (getKittyKeyboardFlags() & KITTY_KEYBOARD_FLAG_REPORT_TEXT) != 0;
+    }
+
+    public boolean isKittyKeyboardReportAlternates() {
+        return (getKittyKeyboardFlags() & KITTY_KEYBOARD_FLAG_REPORT_ALTERNATES) != 0;
+    }
+
+    public boolean shouldDisambiguateKittyKeyboard() {
+        int flags = getKittyKeyboardFlags();
+        return (flags & (KITTY_KEYBOARD_FLAG_DISAMBIGUATE | KITTY_KEYBOARD_FLAG_REPORT_ALL_KEYS)) != 0;
     }
 
     /** If mouse events are being sent as escape codes to the terminal. */
@@ -679,6 +751,12 @@ public final class TerminalEmulator {
                     case ESC_CSI_BIGGERTHAN:
                         doCsiBiggerThan(b);
                         break;
+                    case ESC_CSI_EQUAL:
+                        doCsiEqual(b);
+                        break;
+                    case ESC_CSI_LESSTHAN:
+                        doCsiLessThan(b);
+                        break;
                     case ESC_CSI_DOLLAR:
                         boolean originMode = isDecsetInternalBitSet(DECSET_BIT_ORIGIN_MODE);
                         int effectiveTopMargin = originMode ? mTopMargin : 0;
@@ -824,12 +902,16 @@ public final class TerminalEmulator {
                             int columnsAfterCursor = mRightMargin - mCursorCol;
                             int columnsToInsert = Math.min(getArg0(1), columnsAfterCursor);
                             int columnsToMove = columnsAfterCursor - columnsToInsert;
+                            mKittyGraphicsManager.onColumnsInserted(isAlternateBufferActive(), 0, mRows,
+                                    mCursorCol, columnsToInsert, mCursorCol, mRightMargin);
                             mScreen.blockCopy(mCursorCol, 0, columnsToMove, mRows, mCursorCol + columnsToInsert, 0);
                             blockClear(mCursorCol, 0, columnsToInsert, mRows);
                         } else if (b == '~') { // Delete Ps Column(s) (default = 1) (DECDC), VT420 and up.
                             int columnsAfterCursor = mRightMargin - mCursorCol;
                             int columnsToDelete = Math.min(getArg0(1), columnsAfterCursor);
                             int columnsToMove = columnsAfterCursor - columnsToDelete;
+                            mKittyGraphicsManager.onColumnsDeleted(isAlternateBufferActive(), 0, mRows,
+                                    mCursorCol, columnsToDelete, mCursorCol, mRightMargin);
                             mScreen.blockCopy(mCursorCol + columnsToDelete, 0, columnsToMove, mRows, mCursorCol, 0);
                         } else {
                             unknownSequence(b);
@@ -1043,8 +1125,9 @@ public final class TerminalEmulator {
     private void doApc(int b) {
         if (b == 27) {
             continueSequence(ESC_APC_ESCAPE);
+        } else {
+            appendApcCodePoint(b);
         }
-        // Eat APC sequences silently for now.
     }
 
     /**
@@ -1053,11 +1136,44 @@ public final class TerminalEmulator {
     private void doApcEscape(int b) {
         if (b == '\\') {
             // A String Terminator (ST), ending the APC escape sequence.
+            if (!mDiscardingApc) {
+                KittyGraphicsPlacement placement = mKittyGraphicsManager.handleApc(mApcArgs.toString(), mCursorCol, mCursorRow,
+                        mCellWidthPixels, mCellHeightPixels, isAlternateBufferActive());
+                if (placement != null && placement.shouldMoveCursor() && !placement.isVirtual()) {
+                    mCursorCol = Math.min(mColumns - 1, mCursorCol + placement.getColumns());
+                    mCursorRow = Math.min(mRows - 1, mCursorRow + placement.getRows());
+                }
+            }
+            mApcArgs.setLength(0);
+            mDiscardingApc = false;
+            mApcPayloadStarted = false;
+            mApcPayloadLength = 0;
             finishSequence();
         } else {
             // The Escape character was not the start of a String Terminator (ST),
             // but instead just data inside of the APC escape sequence.
+            appendApcCodePoint(27);
+            appendApcCodePoint(b);
             continueSequence(ESC_APC);
+        }
+    }
+
+    private void appendApcCodePoint(int codePoint) {
+        if (mDiscardingApc) return;
+        int length = Character.charCount(codePoint);
+        if (mApcPayloadStarted && mApcPayloadLength + length > KittyGraphicsManager.MAX_PENDING_ENCODED_TRANSFER_BYTES) {
+            mApcArgs.setLength(0);
+            mDiscardingApc = true;
+        } else if (!mApcPayloadStarted && mApcArgs.length() + length > MAX_APC_COMMAND_LENGTH) {
+            mApcArgs.setLength(0);
+            mDiscardingApc = true;
+        } else {
+            mApcArgs.appendCodePoint(codePoint);
+            if (mApcPayloadStarted) {
+                mApcPayloadLength += length;
+            } else if (codePoint == ';' && mApcArgs.charAt(0) == 'G') {
+                mApcPayloadStarted = true;
+            }
         }
     }
 
@@ -1136,8 +1252,10 @@ public final class TerminalEmulator {
                 long style = getStyle();
                 for (int row = startRow; row < endRow; row++) {
                     for (int col = startCol; col < endCol; col++) {
-                        if ((TextStyle.decodeEffect(mScreen.getStyleAt(row, col)) & TextStyle.CHARACTER_ATTRIBUTE_PROTECTED) == 0)
+                        if ((TextStyle.decodeEffect(mScreen.getStyleAt(row, col)) & TextStyle.CHARACTER_ATTRIBUTE_PROTECTED) == 0) {
                             mScreen.setChar(col, row, fillChar, style);
+                            mKittyGraphicsManager.onCellsErased(isAlternateBufferActive(), col, row, 1, 1);
+                        }
                     }
                 }
                 break;
@@ -1178,8 +1296,62 @@ public final class TerminalEmulator {
             case '$':
                 continueSequence(ESC_CSI_QUESTIONMARK_ARG_DOLLAR);
                 return;
+            case 'u':
+                mSession.write(String.format(Locale.US, "\033[?%du", getKittyKeyboardFlags()));
+                break;
             default:
                 parseArg(b);
+        }
+    }
+
+    private void setKittyKeyboardFlags(int flags) {
+        flags &= KITTY_KEYBOARD_SUPPORTED_FLAGS;
+        if (mScreen == mAltBuffer) {
+            mKittyKeyboardFlagsAlt = flags;
+        } else {
+            mKittyKeyboardFlagsMain = flags;
+        }
+    }
+
+    private Deque<Integer> getKittyKeyboardModeStack() {
+        return mScreen == mAltBuffer ? mKittyKeyboardModeStackAlt : mKittyKeyboardModeStackMain;
+    }
+
+    private void pushKittyKeyboardMode(int flags) {
+        Deque<Integer> stack = getKittyKeyboardModeStack();
+        if (stack.size() == KITTY_KEYBOARD_MODE_STACK_MAX_SIZE) stack.removeFirst();
+        stack.addLast(getKittyKeyboardFlags());
+        setKittyKeyboardFlags(flags);
+    }
+
+    private void popKittyKeyboardMode(int count) {
+        if (count < 1) count = 1;
+        Deque<Integer> stack = getKittyKeyboardModeStack();
+        int flags = 0;
+        for (int i = 0; i < count; i++) {
+            if (stack.isEmpty()) {
+                flags = 0;
+                break;
+            }
+            flags = stack.removeLast();
+        }
+        setKittyKeyboardFlags(flags);
+    }
+
+    private void setKittyKeyboardMode(int flags, int mode) {
+        switch (mode) {
+            case 1:
+                setKittyKeyboardFlags(flags);
+                break;
+            case 2:
+                setKittyKeyboardFlags(getKittyKeyboardFlags() | flags);
+                break;
+            case 3:
+                setKittyKeyboardFlags(getKittyKeyboardFlags() & ~flags);
+                break;
+            default:
+                unknownParameter(mode);
+                break;
         }
     }
 
@@ -1269,8 +1441,10 @@ public final class TerminalEmulator {
                     // Check if buffer size needs to be updated:
                     if (resized) resizeScreen();
                     // Clear new screen if alt buffer:
-                    if (newScreen == mAltBuffer)
+                    if (newScreen == mAltBuffer) {
                         newScreen.blockSet(0, 0, mColumns, mRows, ' ', getStyle());
+                        mKittyGraphicsManager.onCellsErased(true, 0, 0, mColumns, mRows);
+                    }
                 }
                 break;
             }
@@ -1357,6 +1531,31 @@ public final class TerminalEmulator {
                 // (2) enables this feature for keys including the exceptions listed.
                 Logger.logError(mClient, LOG_TAG, "(ignored) CSI > MODIFY RESOURCE: " + getArg0(-1) + " to " + getArg1(-1));
                 break;
+            case 'u':
+                pushKittyKeyboardMode(getArg0(0));
+                break;
+            default:
+                parseArg(b);
+                break;
+        }
+    }
+
+    private void doCsiLessThan(int b) {
+        switch (b) {
+            case 'u':
+                popKittyKeyboardMode(getArg0(1));
+                break;
+            default:
+                parseArg(b);
+                break;
+        }
+    }
+
+    private void doCsiEqual(int b) {
+        switch (b) {
+            case 'u':
+                setKittyKeyboardMode(getArg0(0), getArg1(1));
+                break;
             default:
                 parseArg(b);
                 break;
@@ -1395,6 +1594,7 @@ public final class TerminalEmulator {
     private void doEscPound(int b) {
         switch (b) {
             case '8': // Esc # 8 - DEC screen alignment test - fill screen with E's.
+                mKittyGraphicsManager.onCellsErased(isAlternateBufferActive(), 0, 0, mColumns, mRows);
                 mScreen.blockSet(0, 0, mColumns, mRows, 'E', getStyle());
                 break;
             default:
@@ -1420,6 +1620,8 @@ public final class TerminalEmulator {
                     mCursorCol--;
                 } else {
                     int rows = mBottomMargin - mTopMargin;
+                    mKittyGraphicsManager.onColumnsInserted(isAlternateBufferActive(), mTopMargin, mBottomMargin,
+                            mLeftMargin, 1, mLeftMargin, mRightMargin);
                     mScreen.blockCopy(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin - 1, rows, mLeftMargin + 1, mTopMargin);
                     mScreen.blockSet(mLeftMargin, mTopMargin, 1, rows, ' ', TextStyle.encode(mForeColor, mBackColor, 0));
                 }
@@ -1435,6 +1637,8 @@ public final class TerminalEmulator {
                     mCursorCol++;
                 } else {
                     int rows = mBottomMargin - mTopMargin;
+                    mKittyGraphicsManager.onColumnsDeleted(isAlternateBufferActive(), mTopMargin, mBottomMargin,
+                            mLeftMargin, 1, mLeftMargin, mRightMargin);
                     mScreen.blockCopy(mLeftMargin + 1, mTopMargin, mRightMargin - mLeftMargin - 1, rows, mLeftMargin, mTopMargin);
                     mScreen.blockSet(mRightMargin - 1, mTopMargin, 1, rows, ' ', TextStyle.encode(mForeColor, mBackColor, 0));
                 }
@@ -1462,6 +1666,7 @@ public final class TerminalEmulator {
                 // http://www.vt100.net/docs/vt100-ug/chapter3.html: "Move the active position to the same horizontal
                 // position on the preceding line. If the active position is at the top margin, a scroll down is performed".
                 if (mCursorRow <= mTopMargin) {
+                    mKittyGraphicsManager.onReverseIndex(isAlternateBufferActive(), mTopMargin, mBottomMargin, 1, mLeftMargin, mRightMargin);
                     mScreen.blockCopy(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin, mBottomMargin - (mTopMargin + 1), mLeftMargin, mTopMargin + 1);
                     blockClear(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin);
                 } else {
@@ -1489,6 +1694,10 @@ public final class TerminalEmulator {
                 setDecsetinternalBit(DECSET_BIT_APPLICATION_KEYPAD, false);
                 break;
             case '_': // APC - Application Program Command.
+                mApcArgs.setLength(0);
+                mDiscardingApc = false;
+                mApcPayloadStarted = false;
+                mApcPayloadLength = 0;
                 continueSequence(ESC_APC);
                 break;
             default:
@@ -1549,6 +1758,8 @@ public final class TerminalEmulator {
                 int columnsAfterCursor = mColumns - mCursorCol;
                 int spacesToInsert = Math.min(getArg0(1), columnsAfterCursor);
                 int charsToMove = columnsAfterCursor - spacesToInsert;
+                mKittyGraphicsManager.onColumnsInserted(isAlternateBufferActive(), mCursorRow, mCursorRow + 1,
+                        mCursorCol, spacesToInsert, 0, mColumns);
                 mScreen.blockCopy(mCursorCol, mCursorRow, charsToMove, 1, mCursorCol + spacesToInsert, mCursorRow);
                 blockClear(mCursorCol, mCursorRow, spacesToInsert);
             }
@@ -1628,6 +1839,7 @@ public final class TerminalEmulator {
                 int linesAfterCursor = mBottomMargin - mCursorRow;
                 int linesToInsert = Math.min(getArg0(1), linesAfterCursor);
                 int linesToMove = linesAfterCursor - linesToInsert;
+                mKittyGraphicsManager.onLinesInserted(isAlternateBufferActive(), mCursorRow, linesToInsert, mBottomMargin);
                 mScreen.blockCopy(0, mCursorRow, mColumns, linesToMove, 0, mCursorRow + linesToInsert);
                 blockClear(0, mCursorRow, mColumns, linesToInsert);
             }
@@ -1638,6 +1850,7 @@ public final class TerminalEmulator {
                 int linesAfterCursor = mBottomMargin - mCursorRow;
                 int linesToDelete = Math.min(getArg0(1), linesAfterCursor);
                 int linesToMove = linesAfterCursor - linesToDelete;
+                mKittyGraphicsManager.onLinesDeleted(isAlternateBufferActive(), mCursorRow, linesToDelete, mBottomMargin);
                 mScreen.blockCopy(0, mCursorRow + linesToDelete, mColumns, linesToMove, 0, mCursorRow);
                 blockClear(0, mCursorRow + linesToMove, mColumns, linesToDelete);
             }
@@ -1653,6 +1866,8 @@ public final class TerminalEmulator {
                 int cellsAfterCursor = mColumns - mCursorCol;
                 int cellsToDelete = Math.min(getArg0(1), cellsAfterCursor);
                 int cellsToMove = cellsAfterCursor - cellsToDelete;
+                mKittyGraphicsManager.onColumnsDeleted(isAlternateBufferActive(), mCursorRow, mCursorRow + 1,
+                        mCursorCol, cellsToDelete, 0, mColumns);
                 mScreen.blockCopy(mCursorCol + cellsToDelete, mCursorRow, cellsToMove, 1, mCursorCol, mCursorRow);
                 blockClear(mCursorCol + cellsToMove, mCursorRow, cellsToDelete);
             }
@@ -1672,6 +1887,7 @@ public final class TerminalEmulator {
                     final int linesToScrollArg = getArg0(1);
                     final int linesBetweenTopAndBottomMargins = mBottomMargin - mTopMargin;
                     final int linesToScroll = Math.min(linesBetweenTopAndBottomMargins, linesToScrollArg);
+                    mKittyGraphicsManager.onReverseIndex(isAlternateBufferActive(), mTopMargin, mBottomMargin, linesToScroll, mLeftMargin, mRightMargin);
                     mScreen.blockCopy(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin, linesBetweenTopAndBottomMargins - linesToScroll, mLeftMargin, mTopMargin + linesToScroll);
                     blockClear(mLeftMargin, mTopMargin, mRightMargin - mLeftMargin, linesToScroll);
                 } else {
@@ -1681,7 +1897,7 @@ public final class TerminalEmulator {
                 break;
             case 'X': // "${CSI}${N}X" - Erase ${N:=1} character(s) (ECH). FIXME: Clears character attributes?
                 mAboutToAutoWrap = false;
-                mScreen.blockSet(mCursorCol, mCursorRow, Math.min(getArg0(1), mColumns - mCursorCol), 1, ' ', getStyle());
+                blockClear(mCursorCol, mCursorRow, Math.min(getArg0(1), mColumns - mCursorCol));
                 break;
             case 'Z': // Cursor Backward Tabulation (CBT). Move the active position n tabs backward.
                 int numberOfTabs = getArg0(1);
@@ -1702,8 +1918,10 @@ public final class TerminalEmulator {
                 continueSequence(ESC_CSI_BIGGERTHAN);
                 break;
             case '<': // "Esc [ <" -- start of a private parameter byte
+                continueSequence(ESC_CSI_LESSTHAN);
+                break;
             case '=': // "Esc [ =" -- start of a private parameter byte
-                continueSequence(ESC_CSI_UNSUPPORTED_PARAMETER_BYTE);
+                continueSequence(ESC_CSI_EQUAL);
                 break;
             case '`': // Horizontal position absolute (HPA - http://www.vt100.net/docs/vt510-rm/HPA).
                 setCursorColRespectingOriginMode(getArg0(1) - 1);
@@ -2161,6 +2379,7 @@ public final class TerminalEmulator {
 
     private void blockClear(int sx, int sy, int w, int h) {
         mScreen.blockSet(sx, sy, w, h, ' ', getStyle());
+        mKittyGraphicsManager.onCellsErased(isAlternateBufferActive(), sx, sy, w, h);
     }
 
     private long getStyle() {
@@ -2206,6 +2425,7 @@ public final class TerminalEmulator {
     private void scrollDownOneLine() {
         mScrollCounter++;
         long currentStyle = getStyle();
+        mKittyGraphicsManager.onScrollUp(isAlternateBufferActive(), mTopMargin, mBottomMargin, mLeftMargin, mRightMargin);
         if (mLeftMargin != 0 || mRightMargin != mColumns) {
             // Horizontal margin: Do not put anything into scroll history, just non-margin part of screen up.
             mScreen.blockCopy(mLeftMargin, mTopMargin + 1, mRightMargin - mLeftMargin, mBottomMargin - mTopMargin - 1, mLeftMargin, mTopMargin);
@@ -2475,8 +2695,11 @@ public final class TerminalEmulator {
         if (mInsertMode && displayWidth > 0) {
             // Move character to right one space.
             int destCol = mCursorCol + displayWidth;
-            if (destCol < mRightMargin)
+            if (destCol < mRightMargin) {
+                mKittyGraphicsManager.onColumnsInserted(isAlternateBufferActive(), mCursorRow, mCursorRow + 1,
+                        mCursorCol, displayWidth, mLeftMargin, mRightMargin);
                 mScreen.blockCopy(mCursorCol, mCursorRow, mRightMargin - destCol, 1, destCol, mCursorRow);
+            }
         }
 
         int offsetDueToCombiningChar = ((displayWidth <= 0 && mCursorCol > 0 && !mAboutToAutoWrap) ? 1 : 0);
@@ -2536,6 +2759,7 @@ public final class TerminalEmulator {
 
     /** Reset terminal state so user can interact with it regardless of present state. */
     public void reset() {
+        mKittyGraphicsManager.reset();
         setCursorStyle();
         mArgIndex = 0;
         mContinueSequence = false;
@@ -2559,6 +2783,9 @@ public final class TerminalEmulator {
         setDecsetinternalBit(DECSET_BIT_AUTOWRAP, true);
         setDecsetinternalBit(DECSET_BIT_CURSOR_ENABLED, true);
         mSavedDecSetFlags = mSavedStateMain.mSavedDecFlags = mSavedStateAlt.mSavedDecFlags = mCurrentDecSetFlags;
+        mKittyKeyboardFlagsMain = mKittyKeyboardFlagsAlt = 0;
+        mKittyKeyboardModeStackMain.clear();
+        mKittyKeyboardModeStackAlt.clear();
 
         // XXX: Should we set terminal driver back to IUTF8 with termios?
         mUtf8Index = mUtf8ToFollow = 0;
